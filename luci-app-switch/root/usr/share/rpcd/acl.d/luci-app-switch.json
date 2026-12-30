@@ -1,0 +1,12 @@
+{
+	"luci-app-switch": {
+		"description": "Read-only switch dashboard (display only, no configuration access)",
+		"read": {
+			"ubus": {
+				"system": [ "board", "info" ],
+				"network.device": [ "status" ],
+				"dashboard": [ "cpu", "storage", "vlans", "sfp", "leds" ]
+			}
+		}
+	}
+}

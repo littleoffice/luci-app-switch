@@ -1,0 +1,169 @@
+#!/bin/sh
+# Read-only rpcd helper for luci-app-switch.
+# Exposes five parameter-less methods:
+#   cpu     -> { total, idle }  raw jiffies from /proc/stat (frontend diffs them)
+#   storage -> { mounts: [ {mount,total,used,avail} (KiB) ] }  from df
+#   vlans   -> { bridge: <`bridge -j vlan show` JSON> }  live kernel VLAN table
+#   sfp     -> { temps: { ifname: degC, ... },
+#               types: { ifname: "10GBASE-SR", ... } }  per-module temperature
+#              and a short transceiver-type label, read from each transceiver's
+#              EEPROM/DDM via `ethtool -m` (read-only).
+#   leds    -> { leds: { "green:power": "on"|"off"|"blink", ... } }  system LEDs
+# It reads only /proc/stat and /sys/class/leds, runs df on a fixed mount list, runs
+# `bridge -j vlan show` (live L2 kernel state, NOT /etc/config), and reads SFP
+# module EEPROM diagnostics. No inputs, no writes, no shelling out on
+# user-supplied data.
+
+case "$1" in
+	list)
+		echo '{ "cpu": {}, "storage": {}, "vlans": {}, "sfp": {}, "leds": {} }'
+		;;
+	call)
+		case "$2" in
+			cpu)
+				# first line: cpu  user nice system idle iowait irq softirq steal ...
+				read -r _ u n s idle iowait irq softirq steal _rest < /proc/stat
+				: "${iowait:=0}" "${irq:=0}" "${softirq:=0}" "${steal:=0}"
+				idle_all=$((idle + iowait))
+				total=$((u + n + s + idle + iowait + irq + softirq + steal))
+				printf '{ "total": %d, "idle": %d }\n' "$total" "$idle_all"
+				;;
+			storage)
+				printf '{ "mounts": ['
+				first=1
+				for m in / /overlay; do
+					line=$(df -k "$m" 2>/dev/null | awk 'NR==2')
+					[ -n "$line" ] || continue
+					# df -k columns: Filesystem 1K-blocks Used Available Use% Mounted-on
+					dev=$(echo "$line"  | awk '{print $1}')
+					tot=$(echo "$line"  | awk '{print $2}')
+					usd=$(echo "$line"  | awk '{print $3}')
+					avl=$(echo "$line"  | awk '{print $4}')
+					# de-duplicate identical underlying device (e.g. / == /overlay)
+					case " $seen " in *" $dev "*) continue;; esac
+					seen="$seen $dev"
+					[ "$first" -eq 1 ] || printf ','
+					printf '{"mount":"%s","total":%s,"used":%s,"avail":%s}' "$m" "${tot:-0}" "${usd:-0}" "${avl:-0}"
+					first=0
+				done
+				printf '] }\n'
+				;;
+			vlans)
+				# Live per-port VLAN membership straight from the kernel
+				# bridge table. Read-only, no parameters. Pass the JSON
+				# through verbatim; the frontend parses flags.
+				out=""
+				if command -v bridge >/dev/null 2>&1; then
+					out=$(bridge -j vlan show 2>/dev/null)
+				fi
+				# only emit it if it actually looks like a JSON array
+				case "$out" in
+					\[*) : ;;
+					*) out="[]" ;;
+				esac
+				printf '{ "bridge": %s }\n' "$out"
+				;;
+			sfp)
+				# Per-port SFP/DAC info from the transceiver EEPROM/DDM, read
+				# via ethtool's read-only module dump (SFF-8472). We emit two
+				# maps keyed by ifname:
+				#   temps -> module temperature in degC (omitted when the module
+				#            has no DDM sensor, e.g. passive DACs)
+				#   types -> a short transceiver-type label, best-effort from the
+				#            EEPROM (e.g. "10GBASE-SR", "Passive DAC", "SFP")
+				# No parameters: we scan physical netdevs and only emit ones that
+				# answer. We dump each module once and derive both from it.
+				temps=""; types=""; tfirst=1; yfirst=1
+				if command -v ethtool >/dev/null 2>&1; then
+					for path in /sys/class/net/*; do
+						ifc=$(basename "$path")
+						# skip virtual / non-physical interfaces
+						case "$ifc" in
+							lo|br-*|bond*|wlan*|tap*|tun*|sit*|gre*|ip6tnl*|veth*|*.*) continue;;
+						esac
+						[ -e "$path/device" ] || continue
+						dump=$(ethtool -m "$ifc" 2>/dev/null) || continue
+						[ -n "$dump" ] || continue
+
+						# --- module temperature (DDM) ---
+						# ".... : 33.05 degrees C / 91.49 degrees F" -> 33.05
+						temp=$(printf '%s\n' "$dump" | grep -i 'module temperature' | head -n1 | sed -n \
+							's/.*:[[:space:]]*\(-\{0,1\}[0-9]\{1,\}\(\.[0-9]\{1,\}\)\{0,1\}\)[[:space:]]*degrees C.*/\1/p')
+						if [ -n "$temp" ]; then
+							[ "$tfirst" -eq 1 ] || temps="$temps,"
+							temps="$temps\"$ifc\":$temp"
+							tfirst=0
+						fi
+
+						# --- transceiver type (compact, best-effort) ---
+						# ethtool-full prints one or more "Transceiver type" lines,
+						# e.g. "10G Ethernet: 10G Base-SR". Prefer a media token like
+						# "Base-SR" / "1000BASE-T" (normalised to 10GBASE-SR etc.).
+						# Done in awk so we don't depend on `grep -o`, which the
+						# BusyBox grep applet often lacks. Fall back to passive/active
+						# DAC, then to the raw type value, then the SFF identifier, so
+						# the field is never empty when ethtool returns module data.
+						ty=$(printf '%s\n' "$dump" | awk '
+							/[Tt]ransceiver [Tt]ype/ {
+								v=$0
+								sub(/^[^:]*:[[:space:]]*/, "", v)   # strip "  Transceiver type :  "
+								sub(/^.*:[[:space:]]*/,    "", v)   # strip "10G Ethernet: " style prefix
+								sub(/[[:space:]]+$/,       "", v)
+								if (v ~ /[Bb][Aa][Ss][Ee]-/) { gsub(/[[:space:]]/, "", v); print toupper(v); exit }
+								if (raw == "") raw=v
+							}
+							END { if (raw != "" && raw !~ /unspecified|unknown/) print raw }
+						' | head -n1)
+						if [ -z "$ty" ]; then
+							if printf '%s\n' "$dump" | grep -qi 'passive'; then
+								ty="Passive DAC"
+							elif printf '%s\n' "$dump" | grep -qi 'active cable'; then
+								ty="Active DAC"
+							else
+								# SFF identifier, e.g. "0x03 (SFP)" -> SFP
+								ty=$(printf '%s\n' "$dump" | awk '
+									/[Ii]dentifier/ {
+										if (match($0, /\([^)]*\)/)) { print substr($0, RSTART+1, RLENGTH-2); exit }
+									}')
+							fi
+						fi
+						if [ -n "$ty" ]; then
+							# JSON-escape backslash and double-quote defensively
+							ty=$(printf '%s' "$ty" | sed 's/\\/\\\\/g; s/"/\\"/g')
+							[ "$yfirst" -eq 1 ] || types="$types,"
+							types="$types\"$ifc\":\"$ty\""
+							yfirst=0
+						fi
+					done
+				fi
+				printf '{ "temps": {%s}, "types": {%s} }\n' "$temps" "$types"
+				;;
+			leds)
+				# State of every LED the kernel exposes, as currently driven.
+				# LEDs on a blinking trigger are reported as such, because a
+				# single brightness sample of them means nothing.
+				lfirst=1
+				printf '{ "leds": {'
+				for path in /sys/class/leds/*; do
+					[ -r "$path/brightness" ] || continue
+					name=${path##*/}
+					case "$name" in *[\"\\]*) continue;; esac
+					bright=0; trigger=""
+					read -r bright < "$path/brightness"
+					[ -r "$path/trigger" ] && read -r trigger < "$path/trigger"
+					case "$trigger" in
+						*"[timer]"*|*"[heartbeat]"*) state=blink;;
+						*) [ "${bright:-0}" -gt 0 ] && state=on || state=off;;
+					esac
+					[ "$lfirst" -eq 1 ] || printf ','
+					printf '"%s":"%s"' "$name" "$state"
+					lfirst=0
+				done
+				printf '} }\n'
+				;;
+			*)
+				echo '{}'
+				;;
+		esac
+		;;
+esac
